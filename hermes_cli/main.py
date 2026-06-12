@@ -10827,7 +10827,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "acp", "auth", "backup", "bundles", "checkpoints", "claw", "completion",
         "computer-use",
         "config", "cron", "curator", "dashboard", "debug", "doctor",
-        "dump", "fallback", "gateway", "hooks", "import", "insights",
+        "dump", "fallback", "gateway", "hooks", "import", "improve", "insights",
         "kanban", "login", "logout", "logs", "lsp", "mcp", "memory", "migrate",
         "model", "pairing", "plugins", "portal", "postinstall", "profile", "proxy",
         "send", "sessions", "setup",
@@ -12203,6 +12203,13 @@ def main():
     )
     audit_parser.set_defaults(func=cmd_security)
     security_parser.set_defaults(func=cmd_security)
+
+    # =========================================================================
+    # improve command — verifier-backed improvement task-pack audits
+    # =========================================================================
+    from hermes_cli.improve import register_improve_parser as _register_improve_parser
+
+    _register_improve_parser(subparsers, exit_on_completion=True)
 
     # =========================================================================
     # dump command

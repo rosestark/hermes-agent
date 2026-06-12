@@ -107,3 +107,57 @@ def test_iteration_budget_remaining():
     assert budget.remaining == 2
     budget.refund()
     assert budget.remaining == 3
+
+
+def test_iteration_budget_zero_is_unlimited():
+    """max_total=0 is the explicit unlimited sentinel."""
+    from run_agent import IterationBudget
+
+    budget = IterationBudget(max_total=0)
+
+    assert budget.unlimited is True
+    for _ in range(100):
+        assert budget.consume() is True
+    assert budget.used == 100
+    assert budget.remaining > 0
+
+
+def test_iteration_budget_negative_is_unlimited():
+    """Negative caps are treated as unlimited instead of immediate exhaustion."""
+    from run_agent import IterationBudget
+
+    budget = IterationBudget(max_total=-1)
+
+    assert budget.unlimited is True
+    assert budget.consume() is True
+    assert budget.used == 1
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(0, 0), ("0", 0), (-1, -1), ("-1", -1), (90, 90), ("90", 90)],
+)
+def test_resolve_iteration_limit_accepts_integral_values(raw, expected):
+    """Explicit integral caps keep 0/negative unlimited sentinels intact."""
+    from agent.iteration_budget import resolve_iteration_limit
+
+    assert resolve_iteration_limit(raw, default=123) == expected
+
+
+@pytest.mark.parametrize("raw", [False, True, 0.5, "0.5", float("inf"), "inf", None])
+def test_resolve_iteration_limit_rejects_bool_and_non_integral_values(raw):
+    """Booleans/floats must not truncate into accidental unlimited caps."""
+    from agent.iteration_budget import resolve_iteration_limit
+
+    assert resolve_iteration_limit(raw, default=123) == 123
+
+
+@pytest.mark.parametrize("raw", [False, True, 0.5, "0.5", float("inf")])
+def test_iteration_budget_invalid_caps_fall_back_to_default(raw):
+    """Direct IterationBudget callers must not get accidental unlimited caps."""
+    from run_agent import IterationBudget
+
+    budget = IterationBudget(max_total=raw)
+
+    assert budget.max_total == 90
+    assert budget.unlimited is False

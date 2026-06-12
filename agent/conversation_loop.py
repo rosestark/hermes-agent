@@ -604,12 +604,18 @@ def run_conversation(
     final_response = None
     interrupted = False
     failed = False
+    turn_error = None
     codex_ack_continuations = 0
     length_continue_retries = 0
     truncated_tool_call_retries = 0
     truncated_response_parts: List[str] = []
     compression_attempts = 0
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
+    try:
+        outer_api_error_limit = max(1, int(getattr(agent, "_api_max_retries", 3) or 3))
+    except (TypeError, ValueError):
+        outer_api_error_limit = 3
+    outer_api_error_count = 0
 
     # Per-turn file-mutation verifier state.  Keyed by resolved path;
     # each failed ``write_file`` / ``patch`` call records the error
@@ -672,7 +678,15 @@ def run_conversation(
             should_review_memory=_should_review_memory,
         )
 
-    while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+    max_iterations = int(getattr(agent, "max_iterations", 90) or 0)
+    max_iterations_unlimited = max_iterations <= 0
+    iteration_budget_unlimited = bool(getattr(agent.iteration_budget, "unlimited", False))
+    iteration_limit_label = "∞" if max_iterations_unlimited else str(max_iterations)
+
+    while (
+        (max_iterations_unlimited or api_call_count < max_iterations)
+        and (iteration_budget_unlimited or agent.iteration_budget.remaining > 0)
+    ) or agent._budget_grace_call:
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
         agent._checkpoint_mgr.new_turn()
 
@@ -985,7 +999,7 @@ def run_conversation(
         thinking_spinner = None
         
         if not agent.quiet_mode:
-            agent._vprint(f"\n{agent.log_prefix}🔄 Making API call #{api_call_count}/{agent.max_iterations}...")
+            agent._vprint(f"\n{agent.log_prefix}🔄 Making API call #{api_call_count}/{iteration_limit_label}...")
             agent._vprint(f"{agent.log_prefix}   📊 Request size: {len(api_messages)} messages, ~{approx_tokens:,} tokens (~{total_chars:,} chars)")
             agent._vprint(f"{agent.log_prefix}   🔧 Available tools: {len(agent.tools) if agent.tools else 0}")
         else:
@@ -3560,6 +3574,7 @@ def run_conversation(
                         pass
 
                 agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+                outer_api_error_count = 0
 
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision
@@ -3977,6 +3992,7 @@ def run_conversation(
                     messages.pop()
 
                 messages.append(final_msg)
+                outer_api_error_count = 0
                 
                 _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
                 if not agent.quiet_mode:
@@ -3984,6 +4000,7 @@ def run_conversation(
                 break
             
         except Exception as e:
+            outer_api_error_count += 1
             error_msg = f"Error during OpenAI-compatible API call #{api_call_count}: {str(e)}"
             try:
                 print(f"❌ {error_msg}")
@@ -3996,7 +4013,12 @@ def run_conversation(
             # — users would see a one-line summary on screen with no way to
             # recover the call site.  logger.exception() includes the
             # traceback automatically and emits at ERROR.
-            logger.exception("Outer loop error in API call #%d", api_call_count)
+            logger.exception(
+                "Outer loop error in API call #%d (%d/%d)",
+                api_call_count,
+                outer_api_error_count,
+                outer_api_error_limit,
+            )
             
             # If an assistant message with tool_calls was already appended,
             # the API expects a role="tool" result for every tool_call_id.
@@ -4031,30 +4053,58 @@ def run_conversation(
             # message pollutes history, burns tokens, and risks violating
             # role-alternation invariants.
 
+            if outer_api_error_count >= outer_api_error_limit:
+                _turn_exit_reason = (
+                    f"outer_api_errors_exhausted("
+                    f"{outer_api_error_count}/{outer_api_error_limit})"
+                )
+                turn_error = agent._clean_error_message(error_msg)
+                final_response = (
+                    "I apologize, but I encountered repeated internal "
+                    f"errors while processing the model response: {turn_error}"
+                )
+                failed = True
+                agent._emit_status(
+                    "❌ Repeated response-processing errors — stopping turn"
+                )
+                messages.append({"role": "assistant", "content": final_response})
+                break
+
             # If we're near the limit, break to avoid infinite loops
-            if api_call_count >= agent.max_iterations - 1:
+            if not max_iterations_unlimited and api_call_count >= max_iterations - 1:
                 _turn_exit_reason = f"error_near_max_iterations({error_msg[:80]})"
-                final_response = f"I apologize, but I encountered repeated errors: {error_msg}"
+                turn_error = agent._clean_error_message(error_msg)
+                final_response = f"I apologize, but I encountered repeated errors: {turn_error}"
+                failed = True
                 # Append as assistant so the history stays valid for
                 # session resume (avoids consecutive user messages).
                 messages.append({"role": "assistant", "content": final_response})
                 break
     
+    max_iterations_exhausted = (
+        not max_iterations_unlimited
+        and api_call_count >= max_iterations
+    )
+    iteration_budget_exhausted = (
+        not iteration_budget_unlimited
+        and agent.iteration_budget.remaining <= 0
+    )
+
     if final_response is None and (
-        api_call_count >= agent.max_iterations
-        or agent.iteration_budget.remaining <= 0
+        max_iterations_exhausted
+        or iteration_budget_exhausted
     ):
         # Budget exhausted — ask the model for a summary via one extra
         # API call with tools stripped.  _handle_max_iterations injects a
         # user message and makes a single toolless request.
-        _turn_exit_reason = f"max_iterations_reached({api_call_count}/{agent.max_iterations})"
+        _turn_exit_reason = f"max_iterations_reached({api_call_count}/{iteration_limit_label})"
         agent._emit_status(
-            f"⚠️ Iteration budget exhausted ({api_call_count}/{agent.max_iterations}) "
+            f"⚠️ Iteration budget exhausted ({api_call_count}/{iteration_limit_label}) "
             "— asking model to summarise"
         )
         if not agent.quiet_mode:
             agent._safe_print(
-                f"\n⚠️  Iteration budget exhausted ({api_call_count}/{agent.max_iterations}) "
+                f"\n⚠️  Iteration budget exhausted ({api_call_count}/{iteration_limit_label}) "
                 "— requesting summary..."
             )
         final_response = agent._handle_max_iterations(messages, api_call_count)
@@ -4073,7 +4123,7 @@ def run_conversation(
                         "task_id": _kanban_task,
                         "reason": (
                             f"Iteration budget exhausted "
-                            f"({api_call_count}/{agent.max_iterations}) — "
+                            f"({api_call_count}/{iteration_limit_label}) — "
                             "task could not complete within the allowed "
                             "iterations"
                         ),
@@ -4083,7 +4133,7 @@ def run_conversation(
                 logger.info(
                     "kanban_block called for task %s after iteration "
                     "exhaustion (%d/%d)",
-                    _kanban_task, api_call_count, agent.max_iterations,
+                    _kanban_task, api_call_count, max_iterations,
                 )
             except Exception:
                 logger.warning(
@@ -4096,7 +4146,7 @@ def run_conversation(
     # Determine if conversation completed successfully
     completed = (
         final_response is not None
-        and api_call_count < agent.max_iterations
+        and (max_iterations_unlimited or api_call_count < max_iterations)
         and not failed
     )
 
@@ -4273,6 +4323,8 @@ def run_conversation(
         "cost_source": agent.session_cost_source,
         "session_id": agent.session_id,
     }
+    if turn_error:
+        result["error"] = turn_error
     if agent._tool_guardrail_halt_decision is not None:
         result["guardrail"] = agent._tool_guardrail_halt_decision.to_metadata()
     # If a /steer landed after the final assistant turn (no more tool

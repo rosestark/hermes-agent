@@ -113,6 +113,28 @@ class TestGetSubprocessHome:
         assert seen == [str(root)]
         assert get_hermes_home() == root
 
+    def test_gateway_config_loader_honors_context_override(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        profile = tmp_path / "profile"
+        root.mkdir()
+        profile.mkdir()
+        (root / "config.yaml").write_text("model:\n  default: default-model\n", encoding="utf-8")
+        (profile / "config.yaml").write_text("model:\n  default: routed-model\n", encoding="utf-8")
+
+        import gateway.run as gateway_run
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        monkeypatch.setattr(gateway_run, "_hermes_home", root)
+        assert gateway_run._load_gateway_config()["model"]["default"] == "default-model"
+
+        token = set_hermes_home_override(profile)
+        try:
+            assert gateway_run._load_gateway_config()["model"]["default"] == "routed-model"
+        finally:
+            reset_hermes_home_override(token)
+
+        assert gateway_run._load_gateway_config()["model"]["default"] == "default-model"
+
 
 # ---------------------------------------------------------------------------
 # _make_run_env() injection

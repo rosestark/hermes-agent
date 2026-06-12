@@ -29,13 +29,14 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional, cast
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
 # the module) fail with ModuleNotFoundError for hermes_time et al.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from agent.iteration_budget import resolve_iteration_limit
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import load_config, _expand_env_vars
@@ -78,6 +79,21 @@ def _resolve_cron_disabled_toolsets(cfg: dict) -> list[str]:
         if name and name not in disabled:
             disabled.append(name)
     return disabled
+
+
+def _resolve_cron_max_iterations(cfg: dict | None, default: int = 90) -> int:
+    """Resolve cron-spawned agent max iterations without unsafe coercion."""
+    cfg_dict = cast(dict[str, Any], cfg if isinstance(cfg, dict) else {})
+    agent_raw = cfg_dict.get("agent", {})
+    agent_cfg = cast(dict[str, Any], agent_raw if isinstance(agent_raw, dict) else {})
+    raw_max_iterations: Any = None
+    if "max_turns" in agent_cfg and agent_cfg.get("max_turns") is not None:
+        raw_max_iterations = agent_cfg.get("max_turns")
+    elif cfg_dict.get("max_turns") is not None:
+        raw_max_iterations = cfg_dict.get("max_turns")
+    if raw_max_iterations is None:
+        return default
+    return resolve_iteration_limit(raw_max_iterations, default=default)
 
 
 def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str] | None:
@@ -1502,11 +1518,12 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
                         model = _model_cfg.get("default", model)
         except Exception as e:
             logger.warning("Job '%s': failed to load config.yaml, using defaults: %s", job_id, e)
+        _cfg_dict = cast(dict[str, Any], _cfg if isinstance(_cfg, dict) else {})
 
         # Apply IPv4 preference if configured.
         try:
             from hermes_constants import apply_ipv4_preference
-            _net_cfg = _cfg.get("network", {})
+            _net_cfg = _cfg_dict.get("network", {})
             if isinstance(_net_cfg, dict) and _net_cfg.get("force_ipv4"):
                 apply_ipv4_preference(force=True)
         except Exception:
@@ -1514,12 +1531,13 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
 
         # Reasoning config from config.yaml
         from hermes_constants import parse_reasoning_effort
-        effort = str(_cfg.get("agent", {}).get("reasoning_effort", "")).strip()
+        agent_cfg = cast(dict[str, Any], _cfg_dict.get("agent") if isinstance(_cfg_dict.get("agent"), dict) else {})
+        effort = str(agent_cfg.get("reasoning_effort", "")).strip()
         reasoning_config = parse_reasoning_effort(effort)
 
         # Prefill messages from env or config.yaml
         prefill_messages = None
-        prefill_file = os.getenv("HERMES_PREFILL_MESSAGES_FILE", "") or _cfg.get("prefill_messages_file", "")
+        prefill_file = os.getenv("HERMES_PREFILL_MESSAGES_FILE", "") or _cfg_dict.get("prefill_messages_file", "")
         if prefill_file:
             pfpath = Path(prefill_file).expanduser()
             if not pfpath.is_absolute():
@@ -1534,11 +1552,13 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
                     logger.warning("Job '%s': failed to parse prefill messages file '%s': %s", job_id, pfpath, e)
                     prefill_messages = None
 
-        # Max iterations
-        max_iterations = _cfg.get("agent", {}).get("max_turns") or _cfg.get("max_turns") or 90
+        # Max iterations. ``agent.max_turns: 0`` is an explicit unlimited
+        # sentinel, so use the shared strict parser instead of raw int() coercion.
+        max_iterations = _resolve_cron_max_iterations(_cfg_dict, default=90)
 
         # Provider routing
-        pr = _cfg.get("provider_routing", {})
+        _pr_raw = _cfg_dict.get("provider_routing", {})
+        pr = cast(dict[str, Any], _pr_raw if isinstance(_pr_raw, dict) else {})
 
         from hermes_cli.runtime_provider import (
             resolve_runtime_provider,
@@ -1560,7 +1580,7 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
         except AuthError as auth_exc:
             # Primary provider auth failed — try fallback chain before giving up.
             logger.warning("Job '%s': primary auth failed (%s), trying fallback", job_id, auth_exc)
-            fb = _cfg.get("fallback_providers") or _cfg.get("fallback_model")
+            fb = _cfg_dict.get("fallback_providers") or _cfg_dict.get("fallback_model")
             fb_list = (fb if isinstance(fb, list) else [fb]) if fb else []
             runtime = None
             for entry in fb_list:
@@ -1583,7 +1603,7 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
             message = format_runtime_provider_error(exc)
             raise RuntimeError(message) from exc
 
-        fallback_model = _cfg.get("fallback_providers") or _cfg.get("fallback_model") or None
+        fallback_model = _cfg_dict.get("fallback_providers") or _cfg_dict.get("fallback_model") or None
         credential_pool = None
         runtime_provider = str(runtime.get("provider") or "").strip().lower()
         if runtime_provider:
@@ -1639,9 +1659,9 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
             providers_ignored=pr.get("ignore"),
             providers_order=pr.get("order"),
             provider_sort=pr.get("sort"),
-            openrouter_min_coding_score=(_cfg.get("openrouter") or {}).get("min_coding_score"),
-            enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
-            disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
+            openrouter_min_coding_score=(_cfg_dict.get("openrouter") or {}).get("min_coding_score"),
+            enabled_toolsets=cast(Any, _resolve_cron_enabled_toolsets(job, _cfg_dict)),
+            disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg_dict),
             quiet_mode=True,
             # Cron jobs should always inherit the user's SOUL.md identity from
             # HERMES_HOME. When a workdir is configured, also inject project

@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, parse_qs, urlunparse
 
 from agent.context_compressor import ContextCompressor
-from agent.iteration_budget import IterationBudget
+from agent.iteration_budget import IterationBudget, resolve_iteration_limit
 from agent.memory_manager import StreamingContextScrubber
 from agent.model_metadata import (
     MINIMUM_CONTEXT_LENGTH,
@@ -254,10 +254,10 @@ def init_agent(
     _install_safe_stdio()
 
     agent.model = model
-    agent.max_iterations = max_iterations
+    agent.max_iterations = resolve_iteration_limit(max_iterations, default=90)
     # Shared iteration budget — parent creates, children inherit.
     # Consumed by every LLM turn across parent + all subagents.
-    agent.iteration_budget = iteration_budget or IterationBudget(max_iterations)
+    agent.iteration_budget = iteration_budget or IterationBudget(agent.max_iterations)
     agent.tool_delay = tool_delay
     agent.save_trajectories = save_trajectories
     agent.verbose_logging = verbose_logging

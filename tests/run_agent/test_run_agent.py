@@ -3762,6 +3762,64 @@ class TestRetryExhaustion:
         assert "error" in result
         assert "rate limited" in result["error"]
 
+    def test_unlimited_mode_bounds_repeated_outer_response_processing_errors(self, agent):
+        """max_iterations=0 must not make outer response-processing errors loop forever."""
+        self._setup_agent(agent)
+        agent.max_iterations = 0
+        agent._api_max_retries = 2
+
+        class GuardedUnlimitedBudget:
+            unlimited = True
+            max_total = 0
+
+            def __init__(self):
+                self.used = 0
+
+            @property
+            def remaining(self):
+                return 2**63 - 1
+
+            def consume(self):
+                self.used += 1
+                return True
+
+            def refund(self):
+                if self.used:
+                    self.used -= 1
+
+        budget = GuardedUnlimitedBudget()
+        agent.iteration_budget = budget
+
+        tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[tc],
+        )
+
+        start_calls = []
+
+        def guarded_touch_activity(message=""):
+            if str(message).startswith("starting API call #"):
+                start_calls.append(str(message))
+                assert len(start_calls) <= 2, "unbounded outer API error loop"
+
+        with (
+            patch.object(agent, "_touch_activity", side_effect=guarded_touch_activity),
+            patch.object(agent, "_execute_tool_calls", side_effect=RuntimeError("tool boom")),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert start_calls == ["starting API call #1", "starting API call #2"]
+        assert result.get("completed") is False
+        assert result.get("failed") is True
+        assert result.get("api_calls") == 2
+        assert result.get("turn_exit_reason", "").startswith("outer_api_errors_exhausted")
+        assert "tool boom" in (result.get("final_response") or "")
+
     def test_build_api_kwargs_error_no_unbound_local(self, agent):
         """When _build_api_kwargs raises, except handler must not crash with UnboundLocalError.
 

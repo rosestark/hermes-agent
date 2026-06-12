@@ -12,6 +12,7 @@ from agent.prompt_caching import apply_anthropic_cache_control
 from agent.anthropic_adapter import (
     _is_azure_anthropic_endpoint,
     _is_oauth_token,
+    _read_claude_code_credentials_from_keychain,
     _refresh_oauth_token,
     _to_plain_data,
     _write_claude_code_credentials,
@@ -27,6 +28,15 @@ from agent.anthropic_adapter import (
     run_oauth_setup_token,
 )
 from agent.transports import get_transport
+
+
+@pytest.fixture(autouse=True)
+def no_live_macos_keychain(monkeypatch):
+    """Keep auth tests deterministic on developer Macs with live keychains."""
+    monkeypatch.setattr(
+        "agent.anthropic_adapter._read_claude_code_credentials_from_keychain",
+        lambda: None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +201,34 @@ class TestBuildAnthropicClient:
             # Azure keeps the 1M-context beta (it's not MiniMax).
             betas = kwargs["default_headers"]["anthropic-beta"]
             assert "context-1m-2025-08-07" in betas
+
+
+class TestReadClaudeCodeCredentialsFromKeychain:
+    def test_ignores_non_text_stdout(self, monkeypatch):
+        monkeypatch.setattr("agent.anthropic_adapter.platform.system", lambda: "Darwin")
+        with patch("agent.anthropic_adapter.subprocess.run") as mock_run:
+            mock_run.return_value = SimpleNamespace(returncode=0, stdout=MagicMock())
+            assert _read_claude_code_credentials_from_keychain() is None
+
+    def test_reads_valid_keychain_json(self, monkeypatch):
+        monkeypatch.setattr("agent.anthropic_adapter.platform.system", lambda: "Darwin")
+        payload = json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "keychain-token",
+                "refreshToken": "keychain-refresh",
+                "expiresAt": 12345,
+            }
+        })
+        with patch("agent.anthropic_adapter.subprocess.run") as mock_run:
+            mock_run.return_value = SimpleNamespace(returncode=0, stdout=payload)
+            creds = _read_claude_code_credentials_from_keychain()
+
+        assert creds == {
+            "accessToken": "keychain-token",
+            "refreshToken": "keychain-refresh",
+            "expiresAt": 12345,
+            "source": "macos_keychain",
+        }
 
 
 class TestReadClaudeCodeCredentials:

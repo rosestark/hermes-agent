@@ -39,6 +39,7 @@ import threading
 import time
 import sqlite3
 from collections import OrderedDict
+from contextlib import contextmanager
 from contextvars import copy_context
 from pathlib import Path
 from datetime import datetime
@@ -53,6 +54,7 @@ from typing import Dict, Optional, Any, List, Union
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.async_utils import safe_schedule_threadsafe
 from agent.i18n import t
+from agent.iteration_budget import resolve_iteration_limit
 from hermes_cli.config import cfg_get
 from hermes_cli.fallback_config import get_fallback_chain
 
@@ -755,6 +757,24 @@ from dotenv import load_dotenv  # backward-compat for tests that monkeypatch thi
 from hermes_cli.env_loader import load_hermes_dotenv
 _env_path = _hermes_home / '.env'
 load_hermes_dotenv(hermes_home=_hermes_home, project_env=Path(__file__).resolve().parents[1] / '.env')
+_RUNTIME_ENV_RELOAD_LOCK = threading.RLock()
+
+
+def _active_gateway_hermes_home() -> Path:
+    """Return the Hermes home active for this gateway turn.
+
+    The module-level ``_hermes_home`` remains the default so existing tests can
+    monkeypatch it.  Context-local overrides are used for Discord profile routes.
+    """
+    try:
+        from hermes_constants import get_hermes_home_override
+
+        override = get_hermes_home_override()
+        if override:
+            return Path(override)
+    except Exception:
+        pass
+    return _hermes_home
 
 
 def _reload_runtime_env_preserving_config_authority() -> None:
@@ -765,12 +785,13 @@ def _reload_runtime_env_preserving_config_authority() -> None:
     settings such as agent.max_turns; otherwise a stale HERMES_MAX_ITERATIONS in
     .env can replace the startup bridge on later turns.
     """
+    hermes_home = _active_gateway_hermes_home()
     load_hermes_dotenv(
-        hermes_home=_hermes_home,
+        hermes_home=hermes_home,
         project_env=Path(__file__).resolve().parents[1] / '.env',
     )
 
-    config_path = _hermes_home / 'config.yaml'
+    config_path = hermes_home / 'config.yaml'
     if not config_path.exists():
         return
     try:
@@ -785,6 +806,89 @@ def _reload_runtime_env_preserving_config_authority() -> None:
     agent_cfg = cfg.get("agent", {})
     if isinstance(agent_cfg, dict) and "max_turns" in agent_cfg:
         os.environ["HERMES_MAX_ITERATIONS"] = str(agent_cfg["max_turns"])
+
+
+@contextmanager
+def _scoped_runtime_env_reload():
+    """Temporarily load the active profile env while resolving runtime config.
+
+    Profile-routed gateway turns must not leave profile-specific credentials or
+    HERMES_MAX_ITERATIONS in process-global ``os.environ``.  This context is a
+    short-term compatibility bridge for provider resolution code that still reads
+    from env: serialize the reload, let callers snapshot resolved values, then
+    restore the original process environment before the agent runs.
+    """
+
+    with _RUNTIME_ENV_RELOAD_LOCK:
+        original_env = os.environ.copy()
+        try:
+            _reload_runtime_env_preserving_config_authority()
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(original_env)
+
+
+def _resolve_gateway_max_iterations(user_config: dict | None, default: int = 90) -> int:
+    """Resolve per-turn agent max iterations from routed config, env, then default.
+
+    ``agent.max_turns: 0`` is an explicit unlimited sentinel, so all checks use
+    explicit key presence rather than truthiness.
+    """
+    cfg = user_config if isinstance(user_config, dict) else {}
+    agent_cfg = cfg.get("agent", {})
+    raw: Any = None
+    if isinstance(agent_cfg, dict) and "max_turns" in agent_cfg and agent_cfg.get("max_turns") is not None:
+        raw = agent_cfg.get("max_turns")
+    elif cfg.get("max_turns") is not None:
+        raw = cfg.get("max_turns")
+    else:
+        env_value = os.getenv("HERMES_MAX_ITERATIONS")
+        if env_value not in {None, ""}:
+            raw = env_value
+    if raw is None:
+        return default
+    return resolve_iteration_limit(raw, default=default)
+
+
+def _provider_routing_from_config(user_config: dict | None) -> dict:
+    cfg = user_config if isinstance(user_config, dict) else {}
+    provider_routing = cfg.get("provider_routing", {})
+    return dict(provider_routing) if isinstance(provider_routing, dict) else {}
+
+
+def _materialize_fallback_chain_credentials(fallback_chain: list | None) -> list | None:
+    """Return a copied fallback chain with key_env/api_key_env resolved now.
+
+    Gateway profile routes load a profile-specific ``.env`` only briefly while
+    resolving runtime config.  The ``fallback_model`` chain is consumed later by
+    AIAgent, after process env has been restored, so env-named credentials must
+    be materialized into the chain before leaving the scoped reload.
+    """
+    if not fallback_chain:
+        return None
+    materialized: list = []
+    for entry in fallback_chain:
+        if not isinstance(entry, dict):
+            materialized.append(entry)
+            continue
+        copied = dict(entry)
+        if not str(copied.get("api_key") or "").strip():
+            key_env = str(copied.get("key_env") or copied.get("api_key_env") or "").strip()
+            if key_env:
+                api_key = os.getenv(key_env, "").strip()
+                if api_key:
+                    copied["api_key"] = api_key
+        materialized.append(copied)
+    return materialized or None
+
+
+def _fallback_chain_from_config(user_config: dict | None) -> list | None:
+    cfg = user_config if isinstance(user_config, dict) else {}
+    try:
+        return _materialize_fallback_chain_credentials(get_fallback_chain(cfg) or None)
+    except Exception:
+        return None
 
 
 _DOCKER_VOLUME_SPEC_RE = re.compile(r"^(?P<host>.+):(?P<container>/[^:]+?)(?::(?P<options>[^:]+))?$")
@@ -1114,7 +1218,7 @@ def _try_resolve_fallback_provider() -> dict | None:
     from hermes_cli.runtime_provider import resolve_runtime_provider
     try:
         import yaml as _y
-        cfg_path = _hermes_home / "config.yaml"
+        cfg_path = _active_gateway_hermes_home() / "config.yaml"
         if not cfg_path.exists():
             return None
         with open(cfg_path, encoding="utf-8") as _f:
@@ -1404,13 +1508,14 @@ def _teams_pipeline_plugin_enabled() -> bool:
 
 
 def _load_gateway_config() -> dict:
-    """Load and parse ~/.hermes/config.yaml, returning {} on any error.
+    """Load and parse the active Hermes profile config, returning {} on any error.
 
-    Uses the module-level ``_hermes_home`` (so tests that monkeypatch it
-    still see their fixture) and shares the mtime-keyed raw-yaml cache
-    from ``hermes_cli.config.read_raw_config`` when the paths match.
+    Defaults to the module-level ``_hermes_home`` so tests that monkeypatch it
+    still see their fixture.  When a context-local Hermes-home override is
+    active (for per-channel profile routing), use that profile home instead.
     """
-    config_path = _hermes_home / 'config.yaml'
+    config_home = _active_gateway_hermes_home()
+    config_path = config_home / 'config.yaml'
     try:
         from hermes_cli.config import get_config_path, read_raw_config
         # Fast path: if _hermes_home agrees with the canonical config
@@ -3006,7 +3111,7 @@ class GatewayRunner:
         """Load OpenRouter provider routing preferences from config.yaml."""
         try:
             import yaml as _y
-            cfg_path = _hermes_home / "config.yaml"
+            cfg_path = _active_gateway_hermes_home() / "config.yaml"
             if cfg_path.exists():
                 with open(cfg_path, encoding="utf-8") as _f:
                     cfg = _y.safe_load(_f) or {}
@@ -3025,7 +3130,7 @@ class GatewayRunner:
         """
         try:
             import yaml as _y
-            cfg_path = _hermes_home / "config.yaml"
+            cfg_path = _active_gateway_hermes_home() / "config.yaml"
             if cfg_path.exists():
                 with open(cfg_path, encoding="utf-8") as _f:
                     cfg = _y.safe_load(_f) or {}
@@ -6705,6 +6810,80 @@ class GatewayRunner:
 
         await adapter.send(source.chat_id, content, metadata=metadata)
 
+    def _resolve_discord_profile_route(
+        self,
+        source,
+        user_config: Optional[dict] = None,
+    ) -> Optional[tuple[str, Path]]:
+        """Resolve the Hermes profile route for a Discord source, if configured."""
+
+        if getattr(source, "platform", None) != Platform.DISCORD:
+            return None
+        cfg = user_config if isinstance(user_config, dict) else _load_gateway_config()
+        discord_cfg = cfg.get("discord") or {}
+        routes = discord_cfg.get("profile_routes") or {}
+        target_profile = None
+        if isinstance(routes, dict):
+            normalized_routes = {str(route_key): route_value for route_key, route_value in routes.items()}
+            candidate_keys: list[str] = []
+            if getattr(source, "chat_id", None):
+                candidate_keys.append(str(source.chat_id))
+            if getattr(source, "chat_name", None):
+                candidate_keys.extend([str(source.chat_name), f"#{source.chat_name}"])
+            for key in candidate_keys:
+                if key in normalized_routes:
+                    target_profile = normalized_routes.get(key)
+                    break
+        if isinstance(target_profile, dict):
+            target_profile = target_profile.get("profile")
+        if not isinstance(target_profile, str) or not target_profile.strip():
+            return None
+
+        from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+
+        route_name = normalize_profile_name(target_profile.strip())
+        route_home = Path(resolve_profile_env(route_name)).resolve()
+        return route_name, route_home
+
+    @contextmanager
+    def _discord_profile_route_context(self, source, user_config: Optional[dict] = None):
+        """Temporarily apply a configured Discord channel profile route."""
+
+        token = None
+        route_name = None
+        try:
+            route = self._resolve_discord_profile_route(source, user_config)
+            if route is not None:
+                route_name, route_home = route
+                from hermes_constants import set_hermes_home_override
+
+                token = set_hermes_home_override(route_home)
+                logger.info(
+                    "Discord channel %s routed to Hermes profile %s (%s)",
+                    getattr(source, "chat_id", None) or getattr(source, "chat_name", None) or "?",
+                    route_name,
+                    route_home,
+                )
+            yield
+        finally:
+            if token is not None:
+                try:
+                    from hermes_constants import reset_hermes_home_override
+
+                    reset_hermes_home_override(token)
+                except Exception as profile_reset_exc:
+                    logger.debug(
+                        "Failed to reset profile route override for %s: %s",
+                        route_name or "?",
+                        profile_reset_exc,
+                    )
+
+    async def _run_with_discord_profile_route(self, source, action, user_config: Optional[dict] = None):
+        """Run an awaitable action under the Discord channel's routed profile."""
+
+        with self._discord_profile_route_context(source, user_config):
+            return await action()
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
@@ -7187,7 +7366,10 @@ class GatewayRunner:
             # /btw is an alias of /background and resolves to the same canonical
             # name, so this branch handles both commands.
             if _cmd_def_inner and _cmd_def_inner.name == "background":
-                return await self._handle_background_command(event)
+                return await self._run_with_discord_profile_route(
+                    source,
+                    lambda: self._handle_background_command(event),
+                )
 
             # /kanban must bypass the guard. It writes to a profile-agnostic
             # DB (kanban.db), not to the running agent's state. In fact
@@ -7238,7 +7420,10 @@ class GatewayRunner:
                 if _cmd_def_inner.name == "commands":
                     return await self._handle_commands_command(event)
                 if _cmd_def_inner.name == "profile":
-                    return await self._handle_profile_command(event)
+                    return await self._run_with_discord_profile_route(
+                        source,
+                        lambda: self._handle_profile_command(event),
+                    )
                 if _cmd_def_inner.name == "update":
                     return await self._handle_update_command(event)
 
@@ -7494,7 +7679,10 @@ class GatewayRunner:
             return await self._handle_commands_command(event)
         
         if canonical == "profile":
-            return await self._handle_profile_command(event)
+            return await self._run_with_discord_profile_route(
+                source,
+                lambda: self._handle_profile_command(event),
+            )
 
         if canonical == "whoami":
             return await self._handle_whoami_command(event)
@@ -7601,7 +7789,10 @@ class GatewayRunner:
             return await self._handle_rollback_command(event)
 
         if canonical == "background":
-            return await self._handle_background_command(event)
+            return await self._run_with_discord_profile_route(
+                source,
+                lambda: self._handle_background_command(event),
+            )
 
         if canonical == "steer":
             # No active agent — /steer has no tool call to inject into.
@@ -7813,8 +8004,13 @@ class GatewayRunner:
         self._running_agents_ts[_quick_key] = time.time()
         _run_generation = self._begin_session_run_generation(_quick_key)
 
-        try:
-            _agent_result = await self._handle_message_with_agent(event, source, _quick_key, _run_generation)
+        async def _run_claimed_turn():
+            _agent_result = await self._handle_message_with_agent(
+                event,
+                source,
+                _quick_key,
+                _run_generation,
+            )
             # Goal continuation: after the agent returns a final response
             # for this turn, check any standing /goal — the judge will
             # either mark it done, pause it (budget), or enqueue a
@@ -7844,6 +8040,17 @@ class GatewayRunner:
             except Exception as _goal_exc:
                 logger.debug("goal continuation hook failed: %s", _goal_exc)
             return _agent_result
+
+        try:
+            # Discord channel/profile routes must cover the full claimed turn,
+            # not just AIAgent construction.  Session hygiene, auto-loaded
+            # skills, inbound preprocessing, footer/reasoning config, transcript
+            # writeback, and goal continuation all consult profile-scoped
+            # config/env in this path.
+            return await self._run_with_discord_profile_route(
+                source,
+                _run_claimed_turn,
+            )
         finally:
             # If _run_agent replaced the sentinel with a real agent and
             # then cleaned it up, this is a no-op.  If we exited early
@@ -11704,10 +11911,13 @@ class GatewayRunner:
 
         try:
             user_config = _load_gateway_config()
-            model, runtime_kwargs = self._resolve_session_agent_runtime(
-                source=source,
-                user_config=user_config,
-            )
+            with _scoped_runtime_env_reload():
+                max_iterations = _resolve_gateway_max_iterations(user_config)
+                model, runtime_kwargs = self._resolve_session_agent_runtime(
+                    source=source,
+                    user_config=user_config,
+                )
+                fallback_model = _fallback_chain_from_config(user_config)
             if not runtime_kwargs.get("api_key"):
                 await adapter.send(
                     source.chat_id,
@@ -11723,8 +11933,7 @@ class GatewayRunner:
             agent_cfg = user_config.get("agent") or {}
             disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
 
-            pr = self._provider_routing
-            max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
+            pr = _provider_routing_from_config(user_config)
             reasoning_config = self._resolve_session_reasoning_config(source=source)
             self._reasoning_config = reasoning_config
             self._service_tier = self._load_service_tier()
@@ -11774,7 +11983,7 @@ class GatewayRunner:
                     chat_type=source.chat_type,
                     thread_id=source.thread_id,
                     session_db=self._session_db,
-                    fallback_model=self._fallback_model,
+                    fallback_model=fallback_model,
                 )
                 try:
                     return agent.run_conversation(
@@ -15040,6 +15249,7 @@ class GatewayRunner:
         ("compression", "target_ratio"),
         ("compression", "protect_last_n"),
         ("agent", "disabled_toolsets"),
+        ("agent", "max_turns"),
     )
 
     @classmethod
@@ -15064,6 +15274,10 @@ class GatewayRunner:
                 out[f"{section}.{key}"] = section_val.get(key)
             else:
                 out[f"{section}.{key}"] = None
+        out["max_turns"] = cfg.get("max_turns")
+        out["provider_routing"] = cfg.get("provider_routing")
+        out["fallback_providers"] = cfg.get("fallback_providers")
+        out["fallback_model"] = cfg.get("fallback_model")
         try:
             from tools.registry import registry
 
@@ -15841,8 +16055,11 @@ class GatewayRunner:
         user_config = _load_gateway_config()
         platform_key = _platform_config_key(source.platform)
 
-        from hermes_cli.tools_config import _get_platform_tools
-        enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+        try:
+            from hermes_cli.tools_config import _get_platform_tools
+            enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+        except Exception:
+            raise
         agent_cfg_local = user_config.get("agent") or {}
         disabled_toolsets = agent_cfg_local.get("disabled_toolsets") or None
 
@@ -15888,7 +16105,6 @@ class GatewayRunner:
         )
         # Disable tool progress for webhooks - they don't support message editing,
         # so each progress line would be sent as a separate message.
-        from gateway.config import Platform
         tool_progress_enabled = progress_mode != "off" and source.platform != Platform.WEBHOOK
         # Natural assistant status messages are intentionally independent from
         # tool progress and token streaming. Users can keep tool_progress quiet
@@ -16496,9 +16712,6 @@ class GatewayRunner:
             # (concurrency-safe). Keep os.environ as fallback for CLI/cron.
             os.environ["HERMES_SESSION_KEY"] = session_key or ""
 
-            # Read from env var or use default (same as CLI)
-            max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
-            
             # Map platform enum to the platform hint key the agent understands.
             # Platform.LOCAL ("local") maps to "cli"; others pass through as-is.
             platform_key = "cli" if source.platform == Platform.LOCAL else source.platform.value
@@ -16513,16 +16726,18 @@ class GatewayRunner:
                 combined_ephemeral = (combined_ephemeral + "\n\n" + self._ephemeral_system_prompt).strip()
 
             # Re-read .env and config for fresh credentials (gateway is long-lived,
-            # keys may change without restart). Keep config.yaml authoritative for
-            # runtime budget settings bridged into env vars.
-            _reload_runtime_env_preserving_config_authority()
-
+            # keys may change without restart). Keep the process env mutation scoped
+            # to runtime resolution so profile-routed turns do not leak credentials
+            # or HERMES_MAX_ITERATIONS into concurrent/unrelated turns.
             try:
-                model, runtime_kwargs = self._resolve_session_agent_runtime(
-                    source=source,
-                    session_key=session_key,
-                    user_config=user_config,
-                )
+                with _scoped_runtime_env_reload():
+                    max_iterations = _resolve_gateway_max_iterations(user_config)
+                    model, runtime_kwargs = self._resolve_session_agent_runtime(
+                        source=source,
+                        session_key=session_key,
+                        user_config=user_config,
+                    )
+                    fallback_model = _fallback_chain_from_config(user_config)
                 logger.debug(
                     "run_agent resolved: model=%s provider=%s session=%s",
                     model, runtime_kwargs.get("provider"), session_key or "",
@@ -16535,7 +16750,7 @@ class GatewayRunner:
                     "tools": [],
                 }
 
-            pr = self._provider_routing
+            pr = _provider_routing_from_config(user_config)
             reasoning_config = self._resolve_session_reasoning_config(
                 source=source,
                 session_key=session_key,
@@ -16647,6 +16862,9 @@ class GatewayRunner:
                 )
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            cache_keys = self._extract_cache_busting_config(user_config)
+            cache_keys["gateway.active_hermes_home"] = str(_active_gateway_hermes_home())
+            cache_keys["gateway.max_iterations"] = max_iterations
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
@@ -16656,7 +16874,7 @@ class GatewayRunner:
                 turn_route["runtime"],
                 enabled_toolsets,
                 combined_ephemeral,
-                cache_keys=self._extract_cache_busting_config(user_config),
+                cache_keys=cache_keys,
             )
             agent = None
             _cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -16707,7 +16925,7 @@ class GatewayRunner:
                     thread_id=source.thread_id,
                     gateway_session_key=session_key,
                     session_db=self._session_db,
-                    fallback_model=self._fallback_model,
+                    fallback_model=fallback_model,
                 )
                 if _cache_lock and _cache is not None:
                     with _cache_lock:
@@ -17545,6 +17763,73 @@ class GatewayRunner:
             _inactivity_timeout = False
             _POLL_INTERVAL = 5.0
 
+            def _failed_executor_response(exc: Exception) -> Dict[str, Any]:
+                """Convert worker-thread failures into normal failed agent results.
+
+                ``asyncio.Task.result()`` re-raises exceptions from the executor
+                coroutine.  In unlimited-timeout mode that used to bypass the
+                gateway's normal ``failed`` handling, so transient provider/API
+                failures after retries skipped transcript preservation and reached
+                the outer generic exception handler instead.
+                """
+                logger.error(
+                    "Agent worker failed for session %s: %s",
+                    session_key or "?",
+                    exc,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+                _agent_ref = agent_holder[0]
+                _activity: Dict[str, Any] = {}
+                if _agent_ref and hasattr(_agent_ref, "get_activity_summary"):
+                    try:
+                        _activity = _agent_ref.get_activity_summary() or {}
+                    except Exception:
+                        _activity = {}
+
+                _api_calls = int(_activity.get("api_call_count", 0) or 0)
+                _context_length = 0
+                _last_prompt_toks = 0
+                _input_toks = 0
+                _output_toks = 0
+                if _agent_ref is not None:
+                    _input_toks = int(getattr(_agent_ref, "session_prompt_tokens", 0) or 0)
+                    _output_toks = int(getattr(_agent_ref, "session_completion_tokens", 0) or 0)
+                    _compressor = getattr(_agent_ref, "context_compressor", None)
+                    if _compressor is not None:
+                        _last_prompt_toks = int(getattr(_compressor, "last_prompt_tokens", 0) or 0)
+                        _context_length = int(getattr(_compressor, "context_length", 0) or 0)
+
+                _error = _redact_gateway_user_facing_secrets(
+                    str(exc) or type(exc).__name__
+                )
+                _prior = result_holder[0] if isinstance(result_holder[0], dict) else {}
+                failed = {
+                    "final_response": "",
+                    "messages": _prior.get("messages", []),
+                    "api_calls": _api_calls or int(_prior.get("api_calls", 0) or 0),
+                    "completed": False,
+                    "failed": True,
+                    "partial": True,
+                    "interrupted": False,
+                    "error": _error,
+                    "tools": tools_holder[0] or [],
+                    "history_offset": len(history),
+                    "last_prompt_tokens": _last_prompt_toks,
+                    "input_tokens": _input_toks,
+                    "output_tokens": _output_toks,
+                    "model": getattr(_agent_ref, "model", None) if _agent_ref else None,
+                    "context_length": _context_length,
+                    "session_id": getattr(_agent_ref, "session_id", session_id) if _agent_ref else session_id,
+                }
+                result_holder[0] = failed
+                _stream_consumer = stream_consumer_holder[0]
+                if _stream_consumer is not None:
+                    try:
+                        _stream_consumer.finish()
+                    except Exception:
+                        pass
+                return failed
+
             if _agent_timeout is None:
                 # Unlimited — still poll periodically for backup interrupt
                 # detection in case monitor_for_interrupt() silently died.
@@ -17554,7 +17839,10 @@ class GatewayRunner:
                         {_executor_task}, timeout=_POLL_INTERVAL
                     )
                     if done:
-                        response = _executor_task.result()
+                        try:
+                            response = _executor_task.result()
+                        except Exception as exc:
+                            response = _failed_executor_response(exc)
                         break
                     # Backup interrupt check: if the monitor task died or
                     # missed the interrupt, catch it here.
@@ -17584,7 +17872,10 @@ class GatewayRunner:
                         {_executor_task}, timeout=_POLL_INTERVAL
                     )
                     if done:
-                        response = _executor_task.result()
+                        try:
+                            response = _executor_task.result()
+                        except Exception as exc:
+                            response = _failed_executor_response(exc)
                         break
                     # Agent still running — check inactivity.
                     _agent_ref = agent_holder[0]
@@ -17938,7 +18229,6 @@ class GatewayRunner:
                 progress_task.cancel()
             interrupt_monitor.cancel()
             _notify_task.cancel()
-
             # Wait for stream consumer to finish its final edit
             if stream_task:
                 # If the agent never created a stream consumer (e.g. non-
